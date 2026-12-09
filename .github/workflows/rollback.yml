@@ -1,0 +1,95 @@
+# 원클릭 롤백: Actions 탭의 Run workflow 버튼으로만 실행한다.
+# 고른 환경의 서비스 트래픽 100%를 이전 리비전으로 옮긴다. 이미지를 다시 만들지 않고 트래픽 설정만 바꾼다.
+# Cloud Run은 롤백할 때 리비전이 준비됐는지 확인하지 않으므로, 옮기기 전에 그 리비전에 rollback 태그를 붙여
+# 태그 URL의 /health 를 먼저 묻는다. 정상이 아니면 옮기지 않는다. 이 요청으로 인스턴스도 미리 켜진다.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 롤백할 환경
+        type: choice
+        options: [production, staging]
+        default: production
+      revision:
+        description: 되돌아갈 리비전 이름 (배포 로그의 "롤백할 곳"). 비우면 지금 리비전 바로 전 리비전
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    # production 을 고르면 배포와 같은 승인을 거친다. SERVICE 변수도 환경마다 따로 있다
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      # 1. 지금 트래픽을 받는 리비전과 되돌아갈 리비전을 정한다
+      - name: 되돌아갈 리비전 정하기
+        id: target
+        run: |
+          SVC="${{ vars.SERVICE }}"
+          gcloud run services describe "$SVC" --region us-central1 --format json > svc.json
+          CURRENT=$(jq -r '.status.traffic | max_by(.percent // 0) | .revisionName' svc.json)
+          TARGET="${{ inputs.revision }}"
+          if [ -z "$TARGET" ]; then
+            # 만든 시각이 최근인 순서로 준비된 리비전을 늘어놓고, 지금 리비전 바로 다음(= 바로 전에 만든) 것을 고른다
+            gcloud run revisions list --service "$SVC" --region us-central1 --sort-by=~metadata.creationTimestamp --format json > revs.json
+            TARGET=$(jq -r --arg cur "$CURRENT" '
+              [.[] | select(any(.status.conditions[]; .type=="Ready" and .status=="True")) | .metadata.name]
+              | (index($cur)) as $i | if $i == null then empty else .[$i + 1] // empty end' revs.json)
+          fi
+          if [ -z "$TARGET" ]; then
+            echo "되돌아갈 리비전을 정하지 못했다. revision 칸에 이름을 넣고 다시 실행한다"
+            exit 1
+          fi
+          if [ "$TARGET" = "$CURRENT" ]; then
+            echo "$TARGET 은 이미 트래픽을 받고 있다. 바꿀 것이 없다"
+            exit 1
+          fi
+          echo "서비스 $SVC, 지금 리비전 $CURRENT, 되돌아갈 리비전 $TARGET"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+
+      # 2. 되돌아갈 리비전이 지금도 정상인지 태그 URL로 확인한다. 트래픽은 아직 바꾸지 않는다
+      - name: 되돌아갈 리비전 확인 (rollback 태그 URL)
+        run: |
+          SVC="${{ vars.SERVICE }}"
+          TARGET="${{ steps.target.outputs.target }}"
+          gcloud run services update-traffic "$SVC" --region us-central1 --update-tags "rollback=$TARGET"
+          URL=$(gcloud run services describe "$SVC" --region us-central1 --format json | jq -r '.status.traffic[] | select(.tag=="rollback") | .url')
+          echo "확인할 주소 $URL"
+          for i in $(seq 1 12); do
+            HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL/health" || true)
+            echo "시도 $i: /health=$HEALTH"
+            if [ "$HEALTH" = "200" ]; then
+              echo "$TARGET 정상"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "$TARGET 이 60초 안에 정상 응답하지 않았다. 롤백하지 않는다"
+          exit 1
+
+      # 3. 트래픽 100%를 되돌아갈 리비전으로 옮기고, 확인용 태그를 지운 뒤 서비스 주소의 /version 을 출력한다
+      - name: 롤백
+        run: |
+          SVC="${{ vars.SERVICE }}"
+          gcloud run services update-traffic "$SVC" --region us-central1 --to-revisions "${{ steps.target.outputs.target }}=100"
+          gcloud run services update-traffic "$SVC" --region us-central1 --remove-tags rollback
+          SERVICE_URL=$(gcloud run services describe "$SVC" --region us-central1 --format 'value(status.url)')
+          echo "서비스 주소 $SERVICE_URL/version:"
+          curl -s --max-time 10 "$SERVICE_URL/version"
+          echo
+          echo "${{ steps.target.outputs.current }} -> ${{ steps.target.outputs.target }} 롤백 완료."
+          echo "다시 새 버전으로 가려면 같은 버튼의 revision 칸에 ${{ steps.target.outputs.current }} 를 넣고 실행한다"
