@@ -84,6 +84,8 @@ def health():
 
 @app.get("/version")
 def version():
+    # 스테이지 6 시험: 일부러 망가뜨린 버전. /health 는 그대로 두고 /version 만 500을 돌려준다. 확인 뒤 Revert 한다
+    raise HTTPException(status_code=500, detail="broken on purpose")
     return {"commit": settings.commit, "revision": settings.revision, "env": settings.env,
             "llm": settings.provider, "model": settings.model, "storage": settings.storage, "auth": settings.auth,
             "banner": os.environ.get("BANNER", "")}
