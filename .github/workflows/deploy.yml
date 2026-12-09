@@ -76,12 +76,14 @@ jobs:
       - name: 스모크 테스트 (태그 URL)
         id: smoke
         run: |
-          TAG_URL=$(gcloud run services describe "${{ vars.SERVICE }}" --region us-central1 --format json | jq -r '.status.traffic[] | select(.tag=="green") | .url')
+          gcloud run services describe "${{ vars.SERVICE }}" --region us-central1 --format json > svc.json
+          TAG_URL=$(jq -r '.status.traffic[] | select(.tag=="green") | .url' svc.json)
+          NEW_REV=$(jq -r '.status.traffic[] | select(.tag=="green") | .revisionName' svc.json)
           if [ -z "$TAG_URL" ] || [ "$TAG_URL" = "null" ]; then
             echo "green 태그 URL을 찾지 못했다"
             exit 1
           fi
-          echo "확인할 주소 $TAG_URL, 기대하는 커밋 $COMMIT"
+          echo "확인할 리비전 $NEW_REV, 주소 $TAG_URL, 기대하는 커밋 $COMMIT"
           for i in $(seq 1 12); do
             HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$TAG_URL/health" || true)
             VERSION=$(curl -s -o version.json -w '%{http_code}' --max-time 5 "$TAG_URL/version" || true)
@@ -89,6 +91,7 @@ jobs:
             echo "시도 $i: /health=$HEALTH, /version=$VERSION, commit=$GOT"
             if [ "$HEALTH" = "200" ] && [ "$VERSION" = "200" ] && [ "$GOT" = "$COMMIT" ]; then
               echo "tag_url=$TAG_URL" >> "$GITHUB_OUTPUT"
+              echo "revision=$NEW_REV" >> "$GITHUB_OUTPUT"
               echo "스모크 테스트 통과"
               exit 0
             fi
@@ -96,6 +99,26 @@ jobs:
           done
           echo "스모크 테스트 실패: 60초 안에 새 리비전에서 정상 응답을 받지 못했다. 전환하지 않는다"
           exit 1
+
+      # 5. 전환: 스모크 테스트를 통과해야만 실행된다(앞 단계가 실패하면 건너뛴다).
+      #    롤백할 곳(지금 트래픽을 받는 리비전)을 로그에 남기고, 가장 최근 리비전이 방금 확인한 리비전과 같을 때만
+      #    --to-latest 로 100% 옮긴다. 리비전 이름으로 옮기지 않으므로 트래픽이 한 리비전에 고정되지 않는다
+      - name: 전환 (새 리비전 100%)
+        id: switch
+        run: |
+          NEW_REV="${{ steps.smoke.outputs.revision }}"
+          gcloud run services describe "${{ vars.SERVICE }}" --region us-central1 --format json > svc.json
+          PREV_REV=$(jq -r '.status.traffic | max_by(.percent // 0) | .revisionName' svc.json)
+          LATEST_REV=$(jq -r '.status.latestReadyRevisionName' svc.json)
+          echo "전환 전 트래픽을 받던 리비전(롤백할 곳): $PREV_REV"
+          echo "스모크 테스트를 통과한 리비전: $NEW_REV, 가장 최근 리비전: $LATEST_REV"
+          if [ "$NEW_REV" != "$LATEST_REV" ]; then
+            echo "가장 최근 리비전이 확인한 리비전과 다르다. 확인하지 않은 리비전으로 옮기지 않도록 전환하지 않는다"
+            exit 1
+          fi
+          gcloud run services update-traffic "${{ vars.SERVICE }}" --region us-central1 --to-latest
+          echo "previous_revision=$PREV_REV" >> "$GITHUB_OUTPUT"
+          echo "$NEW_REV 으로 100% 전환했다. 롤백하려면 $PREV_REV 으로 옮긴다"
 
       - name: 배포 결과
         run: |
