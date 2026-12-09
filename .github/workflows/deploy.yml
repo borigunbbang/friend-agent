@@ -56,6 +56,7 @@ jobs:
           echo "COMMIT=$(jq -r '.spec.containers[0].env[] | select(.name=="COMMIT_SHA") | .value' rev.json)" >> "$GITHUB_ENV"
           echo "staging 리비전 $REV 의 이미지를 승격한다"
 
+      # 3. 새 리비전을 트래픽 0%로 올리고 green 태그를 붙인다. 사용자는 계속 이전 리비전을 쓴다
       - id: deploy
         uses: google-github-actions/deploy-cloudrun@v3
         with:
@@ -66,7 +67,58 @@ jobs:
           env_vars: |
             COMMIT_SHA=${{ env.COMMIT }}
             ENV=${{ vars.ENV }}
+          no_traffic: true
+          tag: green
           flags: --service-account=${{ vars.RUNTIME_SA }} --startup-probe=httpGet.path=/health,periodSeconds=5,failureThreshold=12,timeoutSeconds=2
+
+      # 4. 스모크 테스트: 서비스 주소가 아니라 green 태그 URL로 새 리비전에만 묻는다.
+      #    /health 가 200이고 /version 의 commit 이 이번 커밋이면 통과. 5초 간격으로 12번까지 다시 묻고, 끝까지 안 되면 실패로 멈춘다
+      - name: 스모크 테스트 (태그 URL)
+        id: smoke
+        run: |
+          gcloud run services describe "${{ vars.SERVICE }}" --region us-central1 --format json > svc.json
+          TAG_URL=$(jq -r '.status.traffic[] | select(.tag=="green") | .url' svc.json)
+          NEW_REV=$(jq -r '.status.traffic[] | select(.tag=="green") | .revisionName' svc.json)
+          if [ -z "$TAG_URL" ] || [ "$TAG_URL" = "null" ]; then
+            echo "green 태그 URL을 찾지 못했다"
+            exit 1
+          fi
+          echo "확인할 리비전 $NEW_REV, 주소 $TAG_URL, 기대하는 커밋 $COMMIT"
+          for i in $(seq 1 12); do
+            HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$TAG_URL/health" || true)
+            VERSION=$(curl -s -o version.json -w '%{http_code}' --max-time 5 "$TAG_URL/version" || true)
+            GOT=$(jq -r '.commit // empty' version.json 2>/dev/null || true)
+            echo "시도 $i: /health=$HEALTH, /version=$VERSION, commit=$GOT"
+            if [ "$HEALTH" = "200" ] && [ "$VERSION" = "200" ] && [ "$GOT" = "$COMMIT" ]; then
+              echo "tag_url=$TAG_URL" >> "$GITHUB_OUTPUT"
+              echo "revision=$NEW_REV" >> "$GITHUB_OUTPUT"
+              echo "스모크 테스트 통과"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "스모크 테스트 실패: 60초 안에 새 리비전에서 정상 응답을 받지 못했다. 전환하지 않는다"
+          exit 1
+
+      # 5. 전환: 스모크 테스트를 통과해야만 실행된다(앞 단계가 실패하면 건너뛴다).
+      #    롤백할 곳(지금 트래픽을 받는 리비전)을 로그에 남기고, 가장 최근 리비전이 방금 확인한 리비전과 같을 때만
+      #    --to-latest 로 100% 옮긴다. 리비전 이름으로 옮기지 않으므로 트래픽이 한 리비전에 고정되지 않는다
+      - name: 전환 (새 리비전 100%)
+        id: switch
+        run: |
+          NEW_REV="${{ steps.smoke.outputs.revision }}"
+          gcloud run services describe "${{ vars.SERVICE }}" --region us-central1 --format json > svc.json
+          PREV_REV=$(jq -r '.status.traffic | max_by(.percent // 0) | .revisionName' svc.json)
+          LATEST_REV=$(jq -r '.status.latestReadyRevisionName' svc.json)
+          echo "전환 전 트래픽을 받던 리비전(롤백할 곳): $PREV_REV"
+          echo "스모크 테스트를 통과한 리비전: $NEW_REV, 가장 최근 리비전: $LATEST_REV"
+          if [ "$NEW_REV" != "$LATEST_REV" ]; then
+            echo "가장 최근 리비전이 확인한 리비전과 다르다. 확인하지 않은 리비전으로 옮기지 않도록 전환하지 않는다"
+            exit 1
+          fi
+          gcloud run services update-traffic "${{ vars.SERVICE }}" --region us-central1 --to-latest
+          echo "previous_revision=$PREV_REV" >> "$GITHUB_OUTPUT"
+          echo "$NEW_REV 으로 100% 전환했다. 롤백하려면 $PREV_REV 으로 옮긴다"
 
       - name: 배포 결과
         run: |
