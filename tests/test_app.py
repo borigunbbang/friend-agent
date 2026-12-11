@@ -80,3 +80,64 @@ def test_reminder_kept_when_model_date_is_right():
     choice = model_choose("다음 주 토요일 저녁에 알려 줘", [], now, "서울", _ModelSays("2026-12-19T18:30:00+09:00"))
     assert choice.tools[0]["args"]["due_at"] == "2026-12-19T18:30:00+09:00"  # 시각까지 모델 값 유지
     assert not any("create_reminder 의 날짜" in g for g in choice.guards)
+
+
+# ── 사용자 반응 점수 (8강) ──────────────────────────────────────────
+
+def test_feedback_on_own_reply_sends_score(monkeypatch):
+    from app import observability
+
+    sent = []
+    monkeypatch.setattr(observability, "score", lambda *a, **k: sent.append((a, k)) or True)
+    m = store.add_message("local-user", "assistant", "답", {"trace_id": "t-1"})
+    r = client.post("/api/feedback", json={"message_id": m["id"], "value": True})
+    assert r.status_code == 200 and r.json()["scored"] is True
+    assert sent == [(("t-1", "user-feedback", 1), {})]
+
+
+def test_feedback_on_someone_elses_message_is_rejected(monkeypatch):
+    from app import observability
+
+    sent = []
+    monkeypatch.setattr(observability, "score", lambda *a, **k: sent.append(a) or True)
+    other = store.add_message("other-user", "assistant", "남의 답", {"trace_id": "t-other"})
+    assert client.post("/api/feedback", json={"message_id": other["id"], "value": False}).status_code == 404
+    assert client.post("/api/report", json={"message_id": other["id"], "reason": "x"}).status_code == 404
+    assert sent == []  # 남의 트레이스에는 점수가 가지 않는다
+
+
+def test_report_sends_report_score_with_reason(monkeypatch):
+    from app import observability
+
+    sent = []
+    monkeypatch.setattr(observability, "score", lambda *a, **k: sent.append((a, k)) or True)
+    m = store.add_message("local-user", "assistant", "답", {"trace_id": "t-2"})
+    r = client.post("/api/report", json={"message_id": m["id"], "reason": "  틀린 정보  "})
+    assert r.status_code == 200
+    assert sent == [(("t-2", "report", 1), {"comment": "틀린 정보"})]
+
+
+def test_score_masks_comment_and_uses_fixed_id(monkeypatch):
+    from app import observability
+
+    calls = []
+
+    class FakeClient:
+        def create_score(self, **kwargs):
+            calls.append(kwargs)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(observability, "_client", FakeClient())
+    monkeypatch.setattr(observability, "_base", {"environment": "staging"})
+    assert observability.score("t-3", "report", 1, comment="내 번호 010-1234-5678 로 연락") is True
+    assert calls[0]["score_id"] == "t-3-report" and calls[0]["data_type"] == "BOOLEAN"
+    assert calls[0]["environment"] == "staging"  # 트레이스와 같은 환경이어야 화면에서 함께 보인다
+    assert "010-1234-5678" not in calls[0]["comment"] and "[전화번호]" in calls[0]["comment"]
+
+
+def test_feedback_without_langfuse_keys_still_ok():
+    m = store.add_message("local-user", "assistant", "답", {})  # 키가 없으면 trace_id 도 없다
+    r = client.post("/api/feedback", json={"message_id": m["id"], "value": True})
+    assert r.status_code == 200 and r.json() == {"ok": True, "scored": False}

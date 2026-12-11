@@ -81,6 +81,9 @@ body.has-banner .app{height:calc(100dvh - 32px)}
 .note.busy{color:var(--ink-3)}
 .report{font-size:12px;color:var(--ink-3);background:none;border:0;padding:2px 4px;opacity:0;transition:opacity .15s}
 .row.them:hover .report{opacity:1}
+.react{font-size:13px;background:none;border:0;border-radius:8px;padding:2px 5px;opacity:0;transition:opacity .15s;cursor:pointer}
+.row.them:hover .react{opacity:.7}
+.react.on{opacity:1;background:var(--surface-2)}
 .day{align-self:center;font-size:12px;color:var(--ink-3);background:var(--surface-2);border:1px solid var(--line);padding:2px 10px;border-radius:999px}
 
 .composer{padding:10px 24px 18px}
@@ -399,6 +402,15 @@ function addRow(role, text, opts = {}) {
 function bindReport(row, id) {
   let btn = row.querySelector(".report");
   if (!btn) { btn = document.createElement("button"); btn.className = "report"; btn.textContent = "신고"; row.appendChild(btn); }
+  // 좋아요, 별로예요: 신고 버튼 앞에 둔다. 다시 누르면 다른 쪽으로 바뀐다(서버는 점수를 덮어쓴다)
+  for (const [value, label, title] of [[true, "👍", "좋아요"], [false, "👎", "별로예요"]]) {
+    let b = row.querySelector(`.react[data-v="${value}"]`);
+    if (!b) { b = document.createElement("button"); b.className = "react"; b.dataset.v = value; b.textContent = label; b.title = title; row.insertBefore(b, btn); }
+    b.onclick = async () => {
+      await api("/api/feedback", {method: "POST", body: JSON.stringify({message_id: id, value})});
+      row.querySelectorAll(".react").forEach(x => x.classList.toggle("on", x === b));
+    };
+  }
   btn.onclick = async () => {
     const reason = prompt("어떤 점이 부적절했나요? (선택)") ?? null;
     if (reason === null) return;

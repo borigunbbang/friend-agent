@@ -71,6 +71,11 @@ class ReportRequest(BaseModel):
     reason: str = ""
 
 
+class FeedbackRequest(BaseModel):
+    message_id: int
+    value: bool  # 좋아요 True, 별로예요 False
+
+
 @app.get("/", response_class=HTMLResponse)
 def home():
     page = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
@@ -188,11 +193,29 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
         raise HTTPException(500, str(error)) from error
 
 
+def own_reply(uid, message_id):
+    """로그인한 사용자의 답 메시지만 돌려준다. 남의 메시지나 사용자 메시지면 404."""
+    m = store.get_message(uid, message_id)
+    if not m or m["role"] != "assistant":
+        raise HTTPException(404, "메시지를 찾을 수 없습니다")
+    return m
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    m = own_reply(user.id, req.message_id)
+    scored = observability.score(m["meta"].get("trace_id"), "user-feedback", 1 if req.value else 0)
+    log("INFO", "답변 반응", message_id=req.message_id, value=req.value, scored=scored)
+    return {"ok": True, "scored": scored}
+
+
 @app.post("/api/report")
 def report(req: ReportRequest, user: User = Depends(current_user)):
-    # 지금은 로그로만 남긴다. 관측 도구를 붙이면 그 도구의 점수로 보낸다.
-    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason))
-    return {"ok": True}
+    m = own_reply(user.id, req.message_id)
+    reason = req.reason.strip()[:500]
+    scored = observability.score(m["meta"].get("trace_id"), "report", 1, comment=reason or None)
+    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(reason), scored=scored)
+    return {"ok": True, "scored": scored}
 
 
 # ── 기억, 약속, 내 데이터 ───────────────────────────────────────────
