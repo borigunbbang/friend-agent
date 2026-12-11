@@ -4,5 +4,8 @@
 """
 import os
 
-os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none"})
+# Langfuse 키를 비워 둔다. .env 에 실제 키가 있어도 테스트 대화가 Langfuse 로 올라가지 않는다
+# (.env 는 이미 있는 환경변수를 덮어쓰지 않는다). 기존 테스트는 "키가 없을 때 앱이 그대로 도는지"도 함께 확인한다.
+os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none",
+                   "LANGFUSE_PUBLIC_KEY": "", "LANGFUSE_SECRET_KEY": ""})
 os.environ.setdefault("ENV", "test")
