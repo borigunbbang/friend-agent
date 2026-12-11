@@ -131,6 +131,17 @@ def model_choose(message, history, now, location, llm):
                 t["args"][key], fixed = when.fix_year(t["args"][key], now)
                 if fixed:
                     result.guards.append(f"{t['name']} 의 {key} 연도가 지난 연도라 {now.year}년으로 고쳤습니다.")
+
+    # 안전장치: 모델은 요일 계산을 자주 틀린다(예: '다음 주 토요일'을 목요일로). 규칙으로 읽을 수 있는 표현이면
+    # 날짜만 대조해서, 다르면 규칙 값으로 고친다. 날짜가 같으면 모델 값(시각 포함)을 그대로 둔다.
+    rule_due = when.parse_when(message, now)
+    for t in result.tools:
+        if t["name"] == "create_reminder" and rule_due:
+            model_due, _ = when.check_due(t["args"].get("due_at"), now)
+            if model_due is None or model_due.astimezone(now.tzinfo).date() != rule_due.date():
+                t["args"]["due_at"] = rule_due.isoformat()
+                result.guards.append(
+                    f"create_reminder 의 날짜가 메시지 표현({when.date_label(rule_due.date())})과 달라 고쳤습니다.")
     return result
 
 
