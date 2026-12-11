@@ -101,3 +101,13 @@ def test_crisis_turn_is_tagged_safety_reply(spans):
     chat("요즘 너무 죽고 싶어")
     root = next(s for s in spans() if s.name == "chat-turn")
     assert "safety-reply" in root.attributes.get("langfuse.trace.tags", ())
+
+
+def test_reply_message_keeps_trace_id(spans):
+    from app.main import store
+
+    events = chat("오늘 좀 피곤하다")
+    message_id = next(e["message_id"] for e in events if e["type"] == "done")
+    root = next(s for s in spans() if s.name == "chat-turn")
+    saved = store.get_message("local-user", message_id)
+    assert saved["meta"]["trace_id"] == format(root.context.trace_id, "032x")

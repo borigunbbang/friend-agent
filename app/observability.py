@@ -203,6 +203,28 @@ def current_trace(name, uid=None, as_type="span", **fields):
         flush()
 
 
+def score(trace_id, name, value, comment=None):
+    """트레이스에 BOOLEAN 점수(0 또는 1)를 남긴다. 보냈으면 True. 키나 트레이스 ID 가 없으면 건너뛴다.
+
+    점수 ID 를 '트레이스ID-점수이름'으로 고정해, 같은 답에 다시 누르면 새로 쌓이지 않고 덮어쓴다.
+    점수에는 트레이스의 자동 마스킹이 적용되지 않으므로 comment 는 직접 가린다.
+    근거 문서: https://langfuse.com/docs/evaluation/evaluation-methods/scores-via-sdk
+    """
+    if not (_client and trace_id):
+        return False
+    try:
+        # environment: 트레이스와 같은 환경으로 보낸다. 생략하면 클라이언트 기본값(default)이 들어가
+        # local, staging 트레이스 화면에서 점수가 보이지 않는다.
+        _client.create_score(score_id=f"{trace_id}-{name}", trace_id=trace_id, name=name, value=float(value),
+                             data_type="BOOLEAN", comment=mask_text(comment) if comment else None,
+                             environment=_base.get("environment"))
+        _client.flush()  # Cloud Run 은 응답을 보낸 뒤 CPU 를 거의 주지 않는다. 응답 전에 보낸다
+        return True
+    except Exception as error:  # 점수 때문에 응답이 실패하면 안 된다
+        log("WARNING", "Langfuse 점수 기록 실패", error=type(error).__name__)
+        return False
+
+
 def record_generation(model, messages, input_tokens, output_tokens, completion_start_time=None):
     """지금 실행 중인 generation 에 모델 이름, 보낸 메시지, 토큰 수를 적는다. LLM 클래스가 호출마다 부른다."""
     if not _client:

@@ -70,7 +70,7 @@ def _turn(message, uid, llm, store, show_panel, trace):
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
                    "action": "safety", "guards": guards}
         yield {"type": "delta", "text": CRISIS_REPLY}
-        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
+        saved = store.add_message(uid, "assistant", CRISIS_REPLY, _with_trace({"action": "safety", "guards": guards}, trace))
         log("WARNING", "위기 표현 안전 응답")
         trace.update(output={"reply": CRISIS_REPLY, "message_id": saved["id"]}, metadata={"safety_reply": True})
         yield {"type": "done", "message_id": saved["id"]}
@@ -127,7 +127,7 @@ def _turn(message, uid, llm, store, show_panel, trace):
         gen.end()
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
-    saved = store.add_message(uid, "assistant", reply, meta)
+    saved = store.add_message(uid, "assistant", reply, _with_trace(meta, trace))
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
@@ -139,6 +139,13 @@ def _turn(message, uid, llm, store, show_panel, trace):
            "updated": [m["text"] for m in changes["updated"]], "removed": [m["text"] for m in changes["removed"]]}
     trace.update(output={"reply": reply, "message_id": saved["id"]})
     yield {"type": "done", "message_id": saved["id"]}
+
+
+def _with_trace(meta, trace):
+    """답 메시지의 meta 에 트레이스 ID 를 남긴다. 사용자 반응(좋아요, 신고)을 이 트레이스의 점수로 보낼 때 쓴다."""
+    if trace.trace_id:
+        meta["trace_id"] = trace.trace_id
+    return meta
 
 
 def greet(uid, llm, store):
