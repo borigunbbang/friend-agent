@@ -48,3 +48,35 @@ def test_due_reminder_is_delivered_only_once():
 def test_ocr_is_off_by_default():
     r = client.post("/api/ocr", files={"photo": ("a.png", b"x", "image/png")})
     assert r.status_code == 404
+
+
+class _ModelSays:
+    """model_choose 에 정해진 JSON 을 돌려주는 가짜 모델."""
+
+    def __init__(self, due_at):
+        self.due_at = due_at
+
+    def complete_json(self, system, user):
+        return {"tools": [{"name": "create_reminder", "args": {"text": "이사", "due_at": self.due_at}}],
+                "confidence": 0.9, "reason": "약속"}
+
+
+def test_reminder_weekday_mistake_is_fixed_by_rule():
+    from zoneinfo import ZoneInfo
+    from app.router import model_choose
+
+    now = datetime(2026, 12, 11, 16, 41, tzinfo=ZoneInfo("Asia/Seoul"))  # 금요일
+    choice = model_choose("나 다음 주 토요일에 이사 가", [], now, "서울", _ModelSays("2026-12-17T09:00:00+09:00"))
+    due = datetime.fromisoformat(choice.tools[0]["args"]["due_at"])
+    assert due.date().isoformat() == "2026-12-19"  # 다음 주 토요일
+    assert any("create_reminder 의 날짜" in g for g in choice.guards)
+
+
+def test_reminder_kept_when_model_date_is_right():
+    from zoneinfo import ZoneInfo
+    from app.router import model_choose
+
+    now = datetime(2026, 12, 11, 16, 41, tzinfo=ZoneInfo("Asia/Seoul"))
+    choice = model_choose("다음 주 토요일 저녁에 알려 줘", [], now, "서울", _ModelSays("2026-12-19T18:30:00+09:00"))
+    assert choice.tools[0]["args"]["due_at"] == "2026-12-19T18:30:00+09:00"  # 시각까지 모델 값 유지
+    assert not any("create_reminder 의 날짜" in g for g in choice.guards)
