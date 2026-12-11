@@ -9,10 +9,14 @@
    응답 뒤 백그라운드로 돌리면 기억 정리가 멈추거나 늦어진다. 그래서 응답을 닫기 전에 처리한다.
 
 결과는 이벤트(dict)로 하나씩 내보낸다. show_panel 이 꺼져 있으면(production) 개발용 이벤트는 아예 만들지 않는다.
+
+Langfuse 계측: 한 턴은 트레이스 chat-turn 하나이고, 단계마다 관찰 단위를 하나씩 만든다(app/observability.py).
+yield 가 없는 구간은 trace.step(...) 으로 감싸고, 답 스트리밍(reply)은 trace.start(...) 로 만들어 직접 닫는다.
+trace.step 의 with 블록 안에는 yield 를 넣지 않는다. 스트리밍 중에는 이벤트마다 스레드가 바뀔 수 있기 때문이다.
 """
 from datetime import timedelta
 
-from app import memory, when
+from app import memory, observability, when
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
@@ -36,6 +40,18 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
 
 
 def run_turn(message, uid, llm, store, show_panel):
+    """한 턴을 트레이스 chat-turn 으로 감싼다. 오류가 나거나 중간에 연결이 끊겨도 트레이스를 닫고 보낸다."""
+    trace = observability.start_trace("chat-turn", uid, input={"message": message})
+    try:
+        yield from _turn(message, uid, llm, store, show_panel, trace)
+    except Exception as error:
+        trace.update(level="ERROR", status_message=type(error).__name__)
+        raise
+    finally:
+        trace.end()  # done 을 보낸 뒤, 응답을 닫기 전에 루트를 닫고 flush 한다
+
+
+def _turn(message, uid, llm, store, show_panel, trace):
     settings = store.get_settings(uid)
     character = store.get_character(uid) or DEFAULT_CHARACTER
     now = when.now_in(settings["timezone"])
@@ -44,19 +60,31 @@ def run_turn(message, uid, llm, store, show_panel):
     store.add_message(uid, "user", message)
 
     # ① 위기 표현
-    if is_crisis(message):
+    with trace.step("safety", input={"message": message}) as obs:
+        crisis = is_crisis(message)
+        obs.update(output={"crisis": crisis})
+    if crisis:
+        trace.tag(["safety-reply"], safety_reply=True)
         guards = ["위기 표현이 있어 캐릭터 설정과 상관없이 정해진 안전 응답을 보냈습니다."]
         if show_panel:
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
                    "action": "safety", "guards": guards}
         yield {"type": "delta", "text": CRISIS_REPLY}
-        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
+        saved = store.add_message(uid, "assistant", CRISIS_REPLY, _with_trace({"action": "safety", "guards": guards}, trace))
         log("WARNING", "위기 표현 안전 응답")
+        trace.update(output={"reply": CRISIS_REPLY, "message_id": saved["id"]}, metadata={"safety_reply": True})
         yield {"type": "done", "message_id": saved["id"]}
         return
 
-    # ② 도구 선택
-    choice = choose(message, history, now, settings["location"], llm)
+    # ② 도구 선택 (모델을 부르면 LLM 클래스가 모델 이름과 토큰을 이 generation 에 적는다)
+    with trace.step("choose-tools", as_type="generation", input={"message": message}) as obs:
+        choice = choose(message, history, now, settings["location"], llm)
+        obs.update(output={"tools": choice.tools, "confidence": choice.confidence, "reason": choice.reason,
+                           "action": choice.action},
+                   metadata={"decided_by": choice.decided_by, "guards": choice.guards})
+    names = [t["name"] for t in choice.tools]
+    # 이후 단계(도구, reply, memory-update)와 루트에 붙는다. 도구별, 확신도별로 트레이스를 걸러 볼 수 있다.
+    trace.tag(names, tools=",".join(names) or "none", confidence=choice.confidence, decided_by=choice.decided_by)
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
                                          for t in choice.tools],
@@ -65,7 +93,13 @@ def run_turn(message, uid, llm, store, show_panel):
 
     # ③ 도구 실행
     ctx = Context(store, uid, settings["location"], settings["timezone"])
-    results = [run_tool(t["name"], t["args"], ctx) for t in choice.tools]
+    results = []
+    for t in choice.tools:
+        with trace.step(f"tool:{t['name']}", input=t["args"]) as obs:
+            r = run_tool(t["name"], t["args"], ctx)
+            failed = {} if r.ok else {"level": "WARNING", "status_message": r.summary}
+            obs.update(output={"ok": r.ok, "summary": r.summary, "data": r.data}, metadata={"ok": r.ok}, **failed)
+        results.append(r)
     for r in results:
         if show_panel:
             yield {"type": "tool", "name": r.name, "label": TOOLS[r.name]["label"], "ok": r.ok,
@@ -79,24 +113,51 @@ def run_turn(message, uid, llm, store, show_panel):
     if show_panel:
         yield {"type": "context", "memories": [m["text"] for m in memories],
                "summary": summary["text"] if summary else None, "recent_messages": len(history)}
-    reply = ""
-    for chunk in llm.chat_stream([{"role": "system", "content": system}, *history, {"role": "user", "content": message}]):
-        reply += chunk
-        yield {"type": "delta", "text": chunk}
+    messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": message}]
+    reply, usage, first = "", {}, None
+    gen = trace.start("reply", as_type="generation", model=llm.model, input=messages)
+    try:
+        for chunk in llm.chat_stream(messages, usage=usage):
+            if first is None:
+                first = observability.now()  # 첫 글자가 나온 시각: 사용자가 기다린 시간을 볼 때 쓴다
+            reply += chunk
+            yield {"type": "delta", "text": chunk}
+    finally:
+        gen.update(output=reply, usage_details=usage or None, completion_start_time=first)
+        gen.end()
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
-    saved = store.add_message(uid, "assistant", reply, meta)
+    saved = store.add_message(uid, "assistant", reply, _with_trace(meta, trace))
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
-    changes = memory.update_memories(store, uid, message, reply, now, llm)
-    memory.maybe_summarize(store, uid, llm)
+    with trace.step("memory-update", as_type="generation", input={"user_message": message, "reply": reply}) as obs:
+        changes = memory.update_memories(store, uid, message, reply, now, llm)
+        obs.update(output={key: [m["text"] for m in items] for key, items in changes.items()})
+    memory.maybe_summarize(store, uid, llm, trace)
     yield {"type": "memory", "added": [m["text"] for m in changes["added"]],
            "updated": [m["text"] for m in changes["updated"]], "removed": [m["text"] for m in changes["removed"]]}
+    trace.update(output={"reply": reply, "message_id": saved["id"]})
     yield {"type": "done", "message_id": saved["id"]}
 
 
+def _with_trace(meta, trace):
+    """답 메시지의 meta 에 트레이스 ID 를 남긴다. 사용자 반응(좋아요, 신고)을 이 트레이스의 점수로 보낼 때 쓴다."""
+    if trace.trace_id:
+        meta["trace_id"] = trace.trace_id
+    return meta
+
+
 def greet(uid, llm, store):
+    """앱을 열 때 먼저 말 걸기를 트레이스 greeting 하나로 남긴다. 말을 걸었는지는 metadata greeted 로 본다."""
+    with observability.current_trace("greeting", uid, as_type="generation") as obs:
+        result = _greet(uid, llm, store)
+        obs.update(output=result["text"] if result else None,
+                   metadata={"greeted": result is not None, "reminders": len(result["reminders"]) if result else 0})
+        return result
+
+
+def _greet(uid, llm, store):
     """앱을 열 때 먼저 말을 건다. 때가 된 약속이 있거나, 대화가 처음이거나, 오래 쉬었을 때만.
 
     약속은 '전달됨'으로 바꾸는 데 성공한 것만 전한다. 창을 두 개 열어도 같은 약속을 두 번 전하지 않는다.

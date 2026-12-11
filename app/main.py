@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app import agent, ocr, when
+from app import agent, observability, ocr, when
 from app.auth import Auth, User
 from app.config import ROOT, load_settings
 from app.llm import make_llm
@@ -29,10 +29,13 @@ from app.tools import CITIES
 
 settings = load_settings()  # 꼭 필요한 값이 없으면 여기서 종료한다
 llm = make_llm(settings)
+observability.init(settings)  # Langfuse 키가 있으면 계측을 켜고, 없으면 끈다(.env 를 읽은 뒤에 부른다)
 store = make_store(settings)
 current_user = Auth(settings)
 
-app = FastAPI(title="AI 친구 에이전트")
+# telemetry: FastAPI 기본 요청 추적을 끈다. 켜 두면 Cloud Run 이 붙인 추적 헤더를 이어받아
+# staging 에서 Langfuse 트레이스가 오류 없이 빠진다.
+app = FastAPI(title="AI 친구 에이전트", telemetry={"tracing": False})
 
 # 시작 지연 스위치(배포 실습용). 포트는 바로 열지만 정한 시간 동안은 준비 중이라 모든 요청에 503을 돌려준다.
 # AI 서비스가 시작할 때 모델 설정이나 색인을 불러오느라 늦게 준비되는 상황을 흉내 낸다. 기본값 0(끔).
@@ -66,6 +69,11 @@ class SettingsRequest(BaseModel):
 class ReportRequest(BaseModel):
     message_id: int
     reason: str = ""
+
+
+class FeedbackRequest(BaseModel):
+    message_id: int
+    value: bool  # 좋아요 True, 별로예요 False
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -185,11 +193,29 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
         raise HTTPException(500, str(error)) from error
 
 
+def own_reply(uid, message_id):
+    """로그인한 사용자의 답 메시지만 돌려준다. 남의 메시지나 사용자 메시지면 404."""
+    m = store.get_message(uid, message_id)
+    if not m or m["role"] != "assistant":
+        raise HTTPException(404, "메시지를 찾을 수 없습니다")
+    return m
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    m = own_reply(user.id, req.message_id)
+    scored = observability.score(m["meta"].get("trace_id"), "user-feedback", 1 if req.value else 0)
+    log("INFO", "답변 반응", message_id=req.message_id, value=req.value, scored=scored)
+    return {"ok": True, "scored": scored}
+
+
 @app.post("/api/report")
 def report(req: ReportRequest, user: User = Depends(current_user)):
-    # 지금은 로그로만 남긴다. 관측 도구를 붙이면 그 도구의 점수로 보낸다.
-    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason))
-    return {"ok": True}
+    m = own_reply(user.id, req.message_id)
+    reason = req.reason.strip()[:500]
+    scored = observability.score(m["meta"].get("trace_id"), "report", 1, comment=reason or None)
+    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(reason), scored=scored)
+    return {"ok": True, "scored": scored}
 
 
 # ── 기억, 약속, 내 데이터 ───────────────────────────────────────────
