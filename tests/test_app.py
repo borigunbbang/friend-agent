@@ -240,3 +240,57 @@ def test_empty_range_tells_first_holiday_after(monkeypatch):
     # 연말 뒤에는 다음 해 첫 공휴일을 찾는다
     result = _holidays(monkeypatch, {"from": "2026-12-26", "to": "2026-12-31"})
     assert "1월 1일(금) 새해" in result.summary
+
+
+# ── 프롬프트 A/B 테스트 (5강) ───────────────────────────────────────
+
+def test_ab_variant_is_off_by_default():
+    from app import observability
+
+    assert observability.ab_variant("user-1") is None
+    assert observability.ab_label(None) is None  # 그룹이 없으면 지금처럼 ENV 에 맞는 라벨을 쓴다
+
+
+def test_ab_variant_keeps_user_in_one_group(monkeypatch):
+    from app import observability
+
+    monkeypatch.setattr(observability, "_ab_test", True)
+    groups = {uid: observability.ab_variant(uid) for uid in (f"user-{i}" for i in range(1000))}
+    assert all(observability.ab_variant(uid) == g for uid, g in groups.items())  # 다시 물어도 같은 그룹
+    share_b = sum(g == "b" for g in groups.values()) / len(groups)
+    assert 0.4 < share_b < 0.6  # 기준값 50이면 대략 반씩 나뉜다
+    assert {observability.ab_label(g) for g in groups.values()} == {"prod-a", "prod-b"}
+
+
+class _FakePrompt:
+    def __init__(self, label, is_fallback=False):
+        self.label, self.is_fallback = label, is_fallback
+
+    def compile(self, **variables):
+        return f"router {self.label}"
+
+
+def test_ab_label_reaches_router_and_falls_back_to_production(monkeypatch):
+    from app import observability
+    from app.router import choose
+
+    asked = []
+
+    class FakeClient:
+        def get_prompt(self, name, label, **kwargs):
+            asked.append(label)
+            return _FakePrompt(label, is_fallback=(label == "prod-b"))  # prod-b 라벨은 아직 없다
+
+        def update_current_generation(self, **kwargs):
+            pass
+
+    class Model(_ModelSays):
+        can_reason = True
+
+    monkeypatch.setattr(observability, "_client", FakeClient())
+    choose("금요일에 이사 알려 줘", [], _eval_now(), "서울", Model("2026-10-16T09:00:00+09:00"), "prod-a")
+    assert asked == ["prod-a"]
+
+    asked.clear()
+    prompt = observability.get_prompt("router", "코드 문장", "prod-b")
+    assert asked == ["prod-b", "production"] and prompt.label == "production"

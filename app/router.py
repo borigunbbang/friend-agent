@@ -166,10 +166,11 @@ def model_choose(message, history, now, location, llm, label=None):
     return result
 
 
-def choose(message, history, now, location, llm):
+def choose(message, history, now, location, llm, label=None):
+    """label 은 가져올 router 프롬프트 라벨이다. 주지 않으면 ENV 에 맞는 라벨을 쓴다(A/B 테스트 때는 prod-a, prod-b)."""
     if getattr(llm, "can_reason", False):
         try:
-            result = model_choose(message, history, now, location, llm)
+            result = model_choose(message, history, now, location, llm, label)
         except Exception as error:  # 모델 응답이 형식에 맞지 않으면 규칙으로 대신한다
             log("WARNING", "모델 도구 선택 실패, 키워드 규칙으로 대신함", error=type(error).__name__)
             result = rule_choose(message, now, location)
