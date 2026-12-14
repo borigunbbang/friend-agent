@@ -147,6 +147,61 @@ def holidays_of(year):
     return _holiday_cache[year]
 
 
+DAY_COUNTS = {3: "사흘", 4: "나흘", 5: "닷새", 6: "엿새", 7: "이레", 8: "여드레", 9: "아흐레", 10: "열흘"}
+
+
+def is_day_off(d):
+    """주말이거나 공휴일이면 True. 다른 해의 공휴일을 못 불러오면 주말만 본다."""
+    if d.weekday() >= 5:
+        return True
+    try:
+        return any(h == d for h, _ in holidays_of(d.year))
+    except httpx.HTTPError:
+        return False
+
+
+def long_break(d):
+    """공휴일 d 와 앞뒤로 이어지는 주말, 공휴일을 묶은 (첫날, 마지막 날). 사흘이 안 되면 None.
+
+    모델은 '금요일 공휴일이면 주말까지 사흘'을 자주 놓치므로 연휴는 코드가 센다.
+    """
+    first, last = d, d
+    while is_day_off(first - timedelta(days=1)):
+        first -= timedelta(days=1)
+    while is_day_off(last + timedelta(days=1)):
+        last += timedelta(days=1)
+    return (first, last) if (last - first).days >= 2 else None
+
+
+def break_label(first, last):
+    days = (last - first).days + 1
+    end = f"{last.day}일({when.WEEKDAYS[last.weekday()]})" if (first.year, first.month) == (last.year, last.month) \
+        else when.date_label(last)
+    return f"{when.date_label(first)}~{end}, {DAY_COUNTS.get(days, f'{days}일')} 연휴"
+
+
+def breaks_of(days):
+    """공휴일 날짜들이 만드는 연휴를 겹치지 않게 모은다. 설날처럼 여러 공휴일이 한 연휴를 이룰 수 있다."""
+    found = []
+    for d in days:
+        span = long_break(d)
+        if span and span not in found:
+            found.append(span)
+    return found
+
+
+def first_holiday_after(day):
+    """day 다음에 오는 첫 공휴일 (날짜, 이름). 못 찾거나 불러오지 못하면 None."""
+    try:
+        for year in (day.year, day.year + 1):
+            later = sorted((d, n) for d, n in holidays_of(year) if d > day)
+            if later:
+                return later[0]
+    except httpx.HTTPError:
+        return None
+    return None
+
+
 def get_holidays(args, ctx):
     today = when.now_in(ctx.timezone).date()
     try:
@@ -160,10 +215,26 @@ def get_holidays(args, ctx):
     data = {"from": start.isoformat(), "to": end.isoformat(),
             "holidays": [{"date": d.isoformat(), "name": n} for d, n in found]}
     if not found:
-        return ToolResult("get_holidays", True, f"{start}부터 {end}까지 공휴일이 없습니다.", data)
+        # 기간에 공휴일이 없으면 모델이 날짜를 지어내지 않도록 그 뒤 첫 공휴일을 함께 알려 준다.
+        summary = f"{start}부터 {end}까지 공휴일이 없습니다."
+        upcoming = first_holiday_after(end)
+        if upcoming:
+            d, n = upcoming
+            data["next_holiday"] = {"date": d.isoformat(), "name": n}
+            spans = breaks_of([d])
+            data["breaks"] = [{"from": a.isoformat(), "to": b.isoformat(), "days": (b - a).days + 1} for a, b in spans]
+            extra = f"({break_label(*spans[0])})" if spans else ""
+            summary += f" 그 뒤 첫 공휴일은 {when.date_label(d)} {n}입니다{extra}."
+        return ToolResult("get_holidays", True, summary, data)
+    spans = breaks_of(d for d, _ in found)
+    data["breaks"] = [{"from": a.isoformat(), "to": b.isoformat(), "days": (b - a).days + 1} for a, b in spans]
     listed = ", ".join(f"{when.date_label(d)} {n}" for d, n in found[:6])
     more = f" 외 {len(found) - 6}일" if len(found) > 6 else ""
-    return ToolResult("get_holidays", True, f"{start}~{end} 공휴일: {listed}{more}.", data)
+    summary = f"{start}~{end} 공휴일: {listed}{more}."
+    shown = breaks_of(d for d, _ in found[:6])
+    if shown:
+        summary += " 이어 쉬는 날: " + "; ".join(break_label(a, b) for a, b in shown) + "."
+    return ToolResult("get_holidays", True, summary, data)
 
 
 # ── 약속 도구 ──────────────────────────────────────────────────────

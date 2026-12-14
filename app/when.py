@@ -1,6 +1,7 @@
 """날짜와 시각 표현을 다루는 도구 모음.
 
-모델을 쓸 때는 모델이 "목요일 아침" 같은 표현을 ISO 시각으로 바꿔 주고, 코드는 그 값을 검사만 한다.
+모델을 쓸 때는 모델이 "목요일 아침" 같은 표현을 ISO 시각으로 바꿔 주고, 코드는 그 값을 검사한다.
+아래 규칙으로 읽을 수 있는 표현이면 날짜는 코드가 계산한 값을 쓴다(app/router.py 의 날짜 안전장치).
 fake 모드(모델 없음)에서는 아래 규칙으로 흔한 표현만 읽는다.
 """
 import re
@@ -10,6 +11,9 @@ from zoneinfo import ZoneInfo
 WEEKDAYS = "월화수목금토일"
 DAY_WORDS = {"오늘": 0, "내일": 1, "모레": 2, "글피": 3}
 PARTS = {"새벽": 5, "아침": 8, "오전": 9, "점심": 12, "오후": 15, "저녁": 19, "밤": 21}
+# 기준일에서 앞으로 세는 표현. '금요일 시험 전날'은 금요일에서 하루를 뺀다.
+# '전 날'처럼 띄어 쓴 형태는 '출발 전 날씨'와 헷갈리므로 읽지 않는다.
+BEFORE_WORDS = {"전날": 1, "하루 전": 1, "이틀 전": 2, "사흘 전": 3}
 
 
 def now_in(tz):
@@ -50,8 +54,17 @@ def day_offset(text, now):
     return None
 
 
+def days_before(text):
+    """'전날', '이틀 전' 같은 표현이 있으면 기준일에서 뺄 날 수. 없으면 0."""
+    return next((n for word, n in BEFORE_WORDS.items() if word in text), 0)
+
+
 def parse_when(text, now):
-    """'내일 아침', '목요일 저녁 7시', '30분 뒤' 같은 표현을 시각으로 바꾼다. 못 읽으면 None."""
+    """'내일 아침', '목요일 저녁 7시', '30분 뒤', '금요일 시험 전날 밤' 같은 표현을 시각으로 바꾼다. 못 읽으면 None.
+
+    '전날', '이틀 전'은 기준일(오늘, 내일, 요일)이 함께 있을 때만 그 날에서 뺀다. 기준일 없이 '전날'만 있으면
+    어느 날의 전날인지 알 수 없으므로 빼지 않는다.
+    """
     m = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가)", text)
     if m:
         n = int(m.group(1))
@@ -74,7 +87,8 @@ def parse_when(text, now):
         hour, minute = (PARTS[part], 0) if part else (9, 0)
     hour %= 24
 
-    base = now + timedelta(days=offset or 0)
+    shift = days_before(text) if offset is not None else 0
+    base = now + timedelta(days=(offset or 0) - shift)
     due = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if offset is None and due <= now:
         due += timedelta(days=1)
