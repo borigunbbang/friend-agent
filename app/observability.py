@@ -82,6 +82,53 @@ def enabled():
     return _client is not None
 
 
+def client():
+    """평가 스크립트처럼 SDK 를 직접 써야 할 때 쓰는 Langfuse 클라이언트. 계측이 꺼져 있으면 None."""
+    return _client
+
+
+# ── 프롬프트 관리 ───────────────────────────────────────────────────
+# 근거 문서(Langfuse Python SDK v5):
+#   https://langfuse.com/docs/prompt-management/get-started
+#   https://langfuse.com/docs/prompt-management/features/guaranteed-availability (fallback)
+#   https://langfuse.com/docs/prompt-management/features/link-to-traces
+PROMPT_FETCH_TIMEOUT = 3  # 초. Langfuse 에 닿지 않을 때 첫 답이 오래 멈추지 않게 짧게 둔다
+
+
+def prompt_label():
+    """ENV 가 production 이면 production 라벨, 그 밖(local, staging 등)에는 staging 라벨을 가져온다."""
+    return "production" if _base.get("environment") == "production" else "staging"
+
+
+def get_prompt(name, fallback, label=None):
+    """Langfuse 프롬프트 관리에서 텍스트 프롬프트를 가져온다.
+
+    SDK 는 가져온 프롬프트를 캐시에 두고(기본 60초) 다시 쓴다. 가져오지 못하면 fallback(코드에 남겨 둔 문장)으로
+    만든 프롬프트를 돌려주고, 이때 is_fallback 이 True 다. 계측이 꺼져 있으면 None 을 돌려준다.
+    """
+    if not _client:
+        return None
+    try:
+        return _client.get_prompt(name, label=label or prompt_label(), type="text", fallback=fallback,
+                                  max_retries=1, fetch_timeout_seconds=PROMPT_FETCH_TIMEOUT)
+    except Exception as error:  # 프롬프트 때문에 답이 실패하면 안 된다
+        log("WARNING", "Langfuse 프롬프트 가져오기 실패, 코드 기본 문장 사용", prompt=name, error=type(error).__name__)
+        return None
+
+
+def link_prompt(prompt):
+    """지금 실행 중인 generation 에 가져온 프롬프트를 연결해, 트레이스에서 이름과 버전이 보이게 한다.
+
+    코드 기본 문장(fallback)으로 만든 프롬프트는 Langfuse 에 있는 버전이 아니므로 연결하지 않는다.
+    """
+    if not (_client and prompt) or getattr(prompt, "is_fallback", False):
+        return
+    try:
+        _client.update_current_generation(prompt=prompt)
+    except Exception as error:  # 계측 때문에 답이 실패하면 안 된다
+        log("WARNING", "Langfuse 프롬프트 연결 실패", error=type(error).__name__)
+
+
 def flush():
     if _client:
         _client.flush()

@@ -111,3 +111,61 @@ def test_reply_message_keeps_trace_id(spans):
     root = next(s for s in spans() if s.name == "chat-turn")
     saved = store.get_message("local-user", message_id)
     assert saved["meta"]["trace_id"] == format(root.context.trace_id, "032x")
+
+
+# ── 프롬프트 관리 (4강) ─────────────────────────────────────────────
+
+class _PicksNothing:
+    """model_choose 에 도구 없음 JSON 을 돌려주는 가짜 모델. 받은 지시문을 기억한다."""
+
+    def complete_json(self, system, user):
+        self.system = system
+        return {"tools": [], "confidence": 0.9, "reason": "일상 대화"}
+
+
+def _now():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime(2026, 12, 14, 14, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+
+
+def test_router_prompt_from_langfuse_is_linked_to_generation(spans, monkeypatch):
+    from langfuse.api import Prompt_Text
+    from langfuse.model import TextPromptClient
+
+    from app import router
+
+    stored = TextPromptClient(Prompt_Text(name="router", version=2, prompt="도구:\n{{tools}}\n규칙: v2", config={},
+                                          labels=["staging"], tags=[], type="text"))
+    asked = {}
+
+    def fake_get_prompt(name, fallback, label=None):
+        asked.update(name=name, label=label or observability.prompt_label())
+        return stored
+
+    monkeypatch.setattr(observability, "get_prompt", fake_get_prompt)
+    llm = _PicksNothing()
+    with observability.client().start_as_current_observation(name="choose-tools", as_type="generation"):
+        router.model_choose("안녕", [], _now(), "서울", llm)
+
+    assert asked == {"name": "router", "label": "staging"}  # ENV 가 production 이 아니면 staging
+    assert llm.system.startswith("도구:\n- get_weather") and llm.system.endswith("규칙: v2")  # {{tools}} 를 채움
+    gen = next(s for s in spans() if s.name == "choose-tools")
+    assert gen.attributes.get("langfuse.observation.prompt.name") == "router"
+    assert gen.attributes.get("langfuse.observation.prompt.version") == 2
+
+
+def test_router_prompt_falls_back_to_code_text_when_langfuse_unreachable(spans):
+    from app import router
+
+    # spans 픽스처의 Langfuse 주소는 닿지 않는 localhost:1 이다
+    text, prompt = router.router_prompt()
+    assert prompt.is_fallback
+    assert text == router.ROUTER_TEMPLATE.replace("{{tools}}", router.tool_lines())
+
+    llm = _PicksNothing()
+    with observability.client().start_as_current_observation(name="choose-tools", as_type="generation"):
+        router.model_choose("안녕", [], _now(), "서울", llm)
+    gen = next(s for s in spans() if s.name == "choose-tools")
+    assert "langfuse.observation.prompt.name" not in gen.attributes  # 코드 문장은 버전이 아니므로 연결하지 않는다
