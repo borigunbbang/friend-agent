@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from app import when
+from app import observability, when
 from app.logs import log
 from app.tools import CITIES, TOOLS
 
@@ -26,12 +26,14 @@ CANCEL_WORDS = ["취소", "지워", "없던 걸로", "안 알려 줘도", "안 �
 LIST_PATTERN = re.compile(r"(약속|알림|리마인드).*(뭐|목록|있어|있지|있었|보여|확인)")
 
 
-def router_prompt():
-    tools = "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
-    return "\n".join([
+# 도구 선택 지시문은 Langfuse 프롬프트 관리(이름 router)에서 가져온다. 아래 문장은 Langfuse 버전 1과 같고,
+# Langfuse 에서 가져오지 못할 때 대신 쓴다. 바뀌는 부분(도구 목록)은 {{tools}} 변수로 두고 서비스가 채운다.
+# 버전 1은 scripts/upload_prompts.py 가 이 문장으로 만든다.
+ROUTER_PROMPT_NAME = "router"
+ROUTER_TEMPLATE = "\n".join([
         "너는 AI 친구 서비스에서 사용자 메시지에 답하기 전에 필요한 도구를 고르는 선택기다.",
         "쓸 수 있는 도구:",
-        tools,
+        "{{tools}}",
         "",
         "규칙:",
         "- 도구가 필요 없는 일상 대화면 tools 를 빈 배열로 둔다. 대부분의 메시지는 여기에 해당한다.",
@@ -46,7 +48,23 @@ def router_prompt():
         "- confidence 는 고른 결과가 맞을 확신을 0과 1 사이 숫자로 쓴다.",
         "- reason 은 고른 이유를 한국어 한 문장으로 쓴다.",
         '- 반드시 JSON 하나로만 답한다: {"tools": [{"name": "도구 이름", "args": {인자}}], "confidence": 0과 1 사이 숫자, "reason": "이유"}',
-    ])
+])
+
+
+def tool_lines():
+    return "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+
+
+def router_prompt(label=None):
+    """도구 선택 지시문과, 그 문장을 가져온 Langfuse 프롬프트를 돌려준다.
+
+    label 을 주지 않으면 ENV 에 맞는 라벨(production 또는 staging)을 쓴다.
+    Langfuse 계측이 꺼져 있으면 프롬프트는 None 이고 코드의 문장을 쓴다.
+    """
+    prompt = observability.get_prompt(ROUTER_PROMPT_NAME, ROUTER_TEMPLATE, label)
+    if prompt is None:
+        return ROUTER_TEMPLATE.replace("{{tools}}", tool_lines()), None
+    return prompt.compile(tools=tool_lines()), prompt
 
 
 @dataclass
@@ -112,11 +130,13 @@ def rule_choose(message, now, location):
 
 # ── 모델 ────────────────────────────────────────────────────────────
 
-def model_choose(message, history, now, location, llm):
+def model_choose(message, history, now, location, llm, label=None):
     recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-4:]) or "(없음)"
     user = (f"[지금] {now.isoformat()} ({when.WEEKDAYS[now.weekday()]}요일)\n[달력]\n{when.calendar_hint(now)}\n"
             f"[사용자 지역] {location}\n[최근 대화]\n{recent}\n\n[메시지]\n{message}")
-    data = llm.complete_json(router_prompt(), user)
+    system, prompt = router_prompt(label)
+    data = llm.complete_json(system, user)
+    observability.link_prompt(prompt)  # 지금 실행 중인 choose-tools generation 에 프롬프트 이름과 버전을 남긴다
     tools = []
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
@@ -132,8 +152,9 @@ def model_choose(message, history, now, location, llm):
                 if fixed:
                     result.guards.append(f"{t['name']} 의 {key} 연도가 지난 연도라 {now.year}년으로 고쳤습니다.")
 
-    # 안전장치: 모델은 요일 계산을 자주 틀린다(예: '다음 주 토요일'을 목요일로). 규칙으로 읽을 수 있는 표현이면
-    # 날짜만 대조해서, 다르면 규칙 값으로 고친다. 날짜가 같으면 모델 값(시각 포함)을 그대로 둔다.
+    # 안전장치: 모델은 요일 계산을 자주 틀린다(예: '다음 주 토요일'을 목요일로, '금요일 시험 전날'을 수요일로).
+    # 규칙으로 읽을 수 있는 표현('전날', '이틀 전' 포함)이면 날짜는 코드가 계산한다. 날짜만 대조해서, 다르면 규칙 값으로
+    # 고친다. 날짜가 같으면 모델 값(시각 포함)을 그대로 둔다.
     rule_due = when.parse_when(message, now)
     for t in result.tools:
         if t["name"] == "create_reminder" and rule_due:
@@ -145,10 +166,11 @@ def model_choose(message, history, now, location, llm):
     return result
 
 
-def choose(message, history, now, location, llm):
+def choose(message, history, now, location, llm, label=None):
+    """label 은 가져올 router 프롬프트 라벨이다. 주지 않으면 ENV 에 맞는 라벨을 쓴다(A/B 테스트 때는 prod-a, prod-b)."""
     if getattr(llm, "can_reason", False):
         try:
-            result = model_choose(message, history, now, location, llm)
+            result = model_choose(message, history, now, location, llm, label)
         except Exception as error:  # 모델 응답이 형식에 맞지 않으면 규칙으로 대신한다
             log("WARNING", "모델 도구 선택 실패, 키워드 규칙으로 대신함", error=type(error).__name__)
             result = rule_choose(message, now, location)

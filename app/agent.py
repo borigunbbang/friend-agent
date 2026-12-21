@@ -81,8 +81,12 @@ def _turn(message, uid, llm, store, show_panel, trace):
         return
 
     # ② 도구 선택 (모델을 부르면 LLM 클래스가 모델 이름과 토큰을 이 generation 에 적는다)
+    # A/B 테스트가 켜져 있으면 사용자 그룹(a, b)에 맞는 router 프롬프트 라벨을 쓰고, 그룹을 트레이스 metadata 에 남긴다.
+    variant = observability.ab_variant(uid)
+    if variant:
+        trace.tag(ab_variant=variant)
     with trace.step("choose-tools", as_type="generation", input={"message": message}) as obs:
-        choice = choose(message, history, now, settings["location"], llm)
+        choice = choose(message, history, now, settings["location"], llm, observability.ab_label(variant))
         obs.update(output={"tools": choice.tools, "confidence": choice.confidence, "reason": choice.reason,
                            "action": choice.action},
                    metadata={"decided_by": choice.decided_by, "guards": choice.guards})
