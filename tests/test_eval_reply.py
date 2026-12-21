@@ -53,3 +53,17 @@ def test_grounded_accepts_grade_words_in_conjugated_form():
     item = {"expect": "grounded", "facts": ["좋음", "7"]}
     assert judge(item, "내일 대구는 초미세먼지가 좋다고 해! 😊")[0]
     assert not judge({"expect": "grounded", "facts": ["-4도", "3도"]}, "겨울이라서 추울 거야!")[0]
+
+
+def test_reply_prompt_puts_tool_results_ahead_of_earlier_refusals():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.agent import TOOL_RESULT_RULE, system_prompt
+    from app.persona import DEFAULT_CHARACTER
+
+    now = datetime(2026, 12, 14, 16, 9, tzinfo=ZoneInfo("Asia/Seoul"))
+    with_tool = system_prompt(DEFAULT_CHARACTER, now, "서울", [], None, ["서울 내일 날씨: 맑음"])
+    without_tool = system_prompt(DEFAULT_CHARACTER, now, "서울", [], None, [])
+    assert TOOL_RESULT_RULE in with_tool
+    assert TOOL_RESULT_RULE not in without_tool

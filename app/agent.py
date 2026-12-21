@@ -25,6 +25,10 @@ from app.tools import TOOLS, Context, run_tool
 
 GREETING_GAP = timedelta(hours=6)  # 마지막 대화 뒤 이만큼 지나면 앱을 열 때 먼저 말을 건다
 
+# 최근 대화에 "날씨는 잘 모르겠어" 같은 앞선 답이 남아 있으면, 모델이 이번 도구 결과를 두고도 그 답을 따라 하는
+# 일이 로그에서 반복됐다(REPORT.md 2절 후보 A). 이번 턴의 도구 결과가 앞선 답보다 우선한다고 적어 둔다.
+TOOL_RESULT_RULE = "위 결과는 방금 조회한 값이다. 앞에서 모른다고 했어도 이 값으로 답하고, 다른 앱을 보라고 하지 않는다."
+
 
 def system_prompt(character, now, location, memories, summary, tool_lines=(), clarify=False):
     parts = [build_persona(character),
@@ -33,7 +37,7 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
     if block:
         parts.append(block)
     if tool_lines:
-        parts.append("[도구 결과]\n" + "\n".join(f"- {line}" for line in tool_lines))
+        parts.append("[도구 결과]\n" + "\n".join(f"- {line}" for line in tool_lines) + "\n" + TOOL_RESULT_RULE)
     if clarify:
         parts.append("[되묻기]\n사용자가 무엇을 원하는지 확실하지 않다. 짧게 되물어서 확인한다.")
     return "\n\n".join(parts)
