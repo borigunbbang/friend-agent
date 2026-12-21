@@ -46,3 +46,10 @@ def test_dataset_has_failure_and_normal_items():
     kinds = {i["category"] for i in items}
     assert kinds == {"failure", "normal"}
     assert all(i["facts"] for i in items if i["expect"] == "grounded")
+
+
+def test_grounded_accepts_grade_words_in_conjugated_form():
+    # 기준선 실험에서 본 답: 도구 결과 '초미세먼지 좋음'을 '좋다고 해'로 옮김
+    item = {"expect": "grounded", "facts": ["좋음", "7"]}
+    assert judge(item, "내일 대구는 초미세먼지가 좋다고 해! 😊")[0]
+    assert not judge({"expect": "grounded", "facts": ["-4도", "3도"]}, "겨울이라서 추울 거야!")[0]

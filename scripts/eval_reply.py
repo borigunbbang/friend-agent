@@ -50,10 +50,16 @@ def read_items():
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+# 미세먼지 등급은 답에서 활용형으로 쓴다("좋음" → "좋다고 해", "나쁨" → "나쁘대").
+GRADE_FORMS = {"좋음": ["좋음", "좋아", "좋다", "좋대", "좋고", "좋은"],
+               "보통": ["보통"],
+               "나쁨": ["나쁨", "나빠", "나쁘", "나쁜"]}
+
+
 def fact_in(fact, reply):
-    """'-4도'는 '영하 4도'로 써도 맞다고 본다. 띄어쓰기는 무시한다."""
+    """'-4도'는 '영하 4도'로, 등급은 활용형으로 써도 맞다고 본다. 띄어쓰기는 무시한다."""
     text = reply.replace(" ", "")
-    options = {fact.replace(" ", "")}
+    options = set(GRADE_FORMS.get(fact, [fact.replace(" ", "")]))
     m = re.fullmatch(r"-(\d+)도", fact)
     if m:
         options.add(f"영하{m.group(1)}도")
